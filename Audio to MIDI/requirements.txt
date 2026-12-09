@@ -13,3 +13,8 @@ soundfile
 transkun
 soxr
 moduleconf
+# Mono: RMVPE and SwiftF0 pitch trackers (ONNX)
+rmvpe-onnx
+swift-f0
+# Drums: 5 drums (ADTOF, PyTorch; not on PyPI)
+adtof-pytorch @ git+https://github.com/xavriley/ADTOF-pytorch@85c192e78f716ea0b111cc8a5ee4a8f6a3a4f8a9
