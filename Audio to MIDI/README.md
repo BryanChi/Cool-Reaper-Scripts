@@ -40,6 +40,9 @@ The window offers to set it up on first run; by hand:
     .venv-midi/bin/pip install rmvpe-onnx swift-f0      # Mono: RMVPE and SwiftF0
     .venv-midi/bin/pip install "git+https://github.com/xavriley/ADTOF-pytorch@85c192e78f716ea0b111cc8a5ee4a8f6a3a4f8a9"   # Drums: 5 drums
 
+Any file REAPER plays works: files libsndfile can't read (M4A, AAC, ALAC, MP4) are decoded
+to a temp WAV first with macOS's afconvert, or ffmpeg when there is one.
+
 `AudioToMidi.py` also works on its own:
 
     .venv-midi/bin/python AudioToMidi.py --in song.wav --out notes.txt --mode auto --bends --pitch rmvpe --kit adtof

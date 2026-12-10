@@ -49,6 +49,47 @@ def progress(pct, msg):
         pass
 
 
+def readable_path(path):
+    """libsndfile reads WAV/AIFF/FLAC/OGG/MP3/CAF but not M4A/AAC/ALAC/MP4 (and librosa no
+    longer falls back to audioread). Such files are decoded once to a temp WAV: afconvert
+    (built into macOS), else ffmpeg. Returns the path to read and a temp file to delete."""
+    import shutil
+    import subprocess
+
+    import soundfile as sf
+
+    try:
+        sf.info(path)
+        return path, None
+    except Exception:  # noqa: BLE001
+        pass
+    fd, wav = tempfile.mkstemp(suffix=".wav", prefix="a2m_")
+    os.close(fd)
+    tries = []
+    afc = "/usr/bin/afconvert"
+    if os.path.exists(afc):
+        tries.append([afc, "-f", "WAVE", "-d", "LEF32", path, wav])
+    for ff in (shutil.which("ffmpeg"), "/opt/homebrew/bin/ffmpeg", "/usr/local/bin/ffmpeg"):
+        if ff and os.path.exists(ff):
+            tries.append([ff, "-nostdin", "-v", "error", "-y", "-i", path, "-vn", "-c:a", "pcm_f32le", wav])
+            break
+    for cmd in tries:
+        try:
+            subprocess.run(cmd, check=True, capture_output=True, timeout=600)
+            sf.info(wav)
+            return wav, wav
+        except Exception:  # noqa: BLE001
+            continue
+    try:
+        os.remove(wav)
+    except OSError:
+        pass
+    ext = os.path.splitext(path)[1] or "this"
+    raise RuntimeError(
+        "Can't read %s files here. Install ffmpeg (brew install ffmpeg), or glue/render the item to WAV." % ext
+    )
+
+
 def load_audio(path, start, dur, sr):
     import librosa
     import numpy as np
@@ -674,7 +715,9 @@ def main():
     PROGRESS = a.progress
     code = 1
     t0 = time.time()
+    tmp_wav = None
     try:
+        a.inp, tmp_wav = readable_path(a.inp)
         sens = min(1.0, max(0.0, a.sens))
         lo = a.low or None
         hi = a.high or None
@@ -742,6 +785,11 @@ def main():
         progress(100, "Error: %s" % e)
         code = 1
     finally:
+        if tmp_wav:
+            try:
+                os.remove(tmp_wav)
+            except OSError:
+                pass
         if a.done:
             with open(a.done, "w") as f:
                 f.write(str(code))
