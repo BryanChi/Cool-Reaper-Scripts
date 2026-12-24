@@ -7,8 +7,12 @@ Lua side turns into a MIDI item.
 Modes
   piano  Transkun (piano-only model, MAESTRO): notes, velocity and sustain pedal. Needs torch.
   poly   Basic Pitch (Spotify, ICASSP 2022) through ONNX Runtime: chords, piano, guitar, mixes.
-  mono   pYIN pitch track cut into notes: bass, vocals, leads. Can add pitch bends.
-  drums  Onsets sorted into kick / snare / hat by band energy (GM 36 / 38 / 42).
+  mono   A pitch track cut into notes: bass, vocals, leads. Can add pitch bends.
+         --pitch picks the tracker: pyin (librosa), rmvpe (RMVPE through ONNX Runtime, best on
+         voice), swift (SwiftF0 through ONNX Runtime, tiny and fast, good on instruments).
+  drums  --kit basic: onsets sorted into kick / snare / hat by band energy (GM 36 / 38 / 42).
+         --kit adtof: ADTOF Frame RNN (PyTorch port), 5 drums: kick 36, snare 38, toms 47,
+         hi-hat 42, cymbals 49.
   auto   Picks one: drums when the sound is mostly percussive, else Basic Pitch, and mono
          instead when Basic Pitch found few real chords (overtone ghosts do not count).
 
@@ -43,6 +47,47 @@ def progress(pct, msg):
         os.replace(tmp, PROGRESS)
     except OSError:
         pass
+
+
+def readable_path(path):
+    """libsndfile reads WAV/AIFF/FLAC/OGG/MP3/CAF but not M4A/AAC/ALAC/MP4 (and librosa no
+    longer falls back to audioread). Such files are decoded once to a temp WAV: afconvert
+    (built into macOS), else ffmpeg. Returns the path to read and a temp file to delete."""
+    import shutil
+    import subprocess
+
+    import soundfile as sf
+
+    try:
+        sf.info(path)
+        return path, None
+    except Exception:  # noqa: BLE001
+        pass
+    fd, wav = tempfile.mkstemp(suffix=".wav", prefix="a2m_")
+    os.close(fd)
+    tries = []
+    afc = "/usr/bin/afconvert"
+    if os.path.exists(afc):
+        tries.append([afc, "-f", "WAVE", "-d", "LEF32", path, wav])
+    for ff in (shutil.which("ffmpeg"), "/opt/homebrew/bin/ffmpeg", "/usr/local/bin/ffmpeg"):
+        if ff and os.path.exists(ff):
+            tries.append([ff, "-nostdin", "-v", "error", "-y", "-i", path, "-vn", "-c:a", "pcm_f32le", wav])
+            break
+    for cmd in tries:
+        try:
+            subprocess.run(cmd, check=True, capture_output=True, timeout=600)
+            sf.info(wav)
+            return wav, wav
+        except Exception:  # noqa: BLE001
+            continue
+    try:
+        os.remove(wav)
+    except OSError:
+        pass
+    ext = os.path.splitext(path)[1] or "this"
+    raise RuntimeError(
+        "Can't read %s files here. Install ffmpeg (brew install ffmpeg), or glue/render the item to WAV." % ext
+    )
 
 
 def load_audio(path, start, dur, sr):
@@ -192,10 +237,83 @@ def chord_share(notes):
 
 
 # ---------------------------------------------------------------------------------------------
-# mono: pYIN
+# mono: pitch trackers. Each returns f0 (Hz, nan when unvoiced), voiced and a 0..1 voicing
+# score on pYIN's frame grid (frame i centered at i * hop / sr), so the note cutting below
+# works the same whatever tracked the pitch.
 
 
-def run_mono(y, sr, sens, min_ms, lo, hi, want_bends):
+def to_grid(t_src, hz, conf, thr, hop, sr, n, lo, hi):
+    """Moves a tracker's frames onto the pYIN grid. Pitch is interpolated in semitones only
+    between two voiced frames; next to an unvoiced frame the nearest frame wins."""
+    import numpy as np
+
+    hz = np.asarray(hz, dtype=np.float64)
+    conf = np.asarray(conf, dtype=np.float64)
+    ok = (conf >= thr) & np.isfinite(hz) & (hz > 0)
+    if lo:
+        ok &= hz >= lo * 0.97
+    if hi:
+        ok &= hz <= hi * 1.03
+    m = np.full(len(hz), np.nan)
+    m[ok] = 69 + 12 * np.log2(hz[ok] / 440.0)
+    t = np.arange(n) * hop / float(sr)
+    if len(t_src) == 0:
+        return np.full(n, np.nan), np.zeros(n, dtype=bool), np.zeros(n)
+    pos = np.interp(t, t_src, np.arange(len(t_src)))
+    i0 = np.clip(np.floor(pos).astype(int), 0, len(t_src) - 1)
+    i1 = np.clip(i0 + 1, 0, len(t_src) - 1)
+    fr = pos - i0
+    near = np.where(fr < 0.5, i0, i1)
+    both = ok[i0] & ok[i1]
+    midi = np.where(both, m[i0] * (1 - fr) + m[i1] * fr, m[near])
+    voiced = both | ok[near]
+    midi[~voiced] = np.nan
+    f0 = 440.0 * 2 ** ((midi - 69) / 12.0)
+    return f0, voiced, conf[near]
+
+
+def track_rmvpe(y, sr, hop, n, sens, lo, hi):
+    progress(8, "Loading RMVPE")
+    try:
+        from rmvpe_onnx import RMVPE, default_model_path
+    except ImportError as e:
+        raise RuntimeError(
+            "RMVPE needs rmvpe-onnx. Install it with: .venv-midi/bin/pip install rmvpe-onnx"
+        ) from e
+    if not os.path.exists(str(default_model_path())):
+        progress(9, "Downloading the RMVPE model (first run only)")
+    model = RMVPE(device="cpu")
+    progress(20, "Tracking pitch (RMVPE)")
+    t, hz, conf, _ = model.predict(y, sr)
+    # RVC's own voicing threshold is 0.03; Fewer -> 0.06, More -> 0.01
+    thr = 0.06 - 0.05 * sens
+    return to_grid(t, hz, conf, thr, hop, sr, n, lo, hi)
+
+
+def track_swift(y, sr, hop, n, sens, lo, hi):
+    progress(10, "Loading SwiftF0")
+    try:
+        from swift_f0 import FMAX, FMIN, SwiftF0
+    except ImportError as e:
+        raise RuntimeError(
+            "SwiftF0 needs swift-f0. Install it with: .venv-midi/bin/pip install swift-f0 soxr"
+        ) from e
+    progress(20, "Tracking pitch (SwiftF0)")
+    fmin = max(FMIN, lo or FMIN)
+    fmax = min(FMAX, hi or FMAX)
+    if not fmin < fmax * 0.95:
+        fmin, fmax = FMIN, FMAX
+    res = SwiftF0().detect(y, sr, fmin=fmin, fmax=fmax)
+    # its confidence is calibrated so 0.5 = voiced; Fewer -> 0.65, More -> 0.35
+    thr = 0.65 - 0.3 * sens
+    return to_grid(res.timestamps, res.pitch_hz, res.confidence, thr, hop, sr, n, lo, hi)
+
+
+# ---------------------------------------------------------------------------------------------
+# mono: note cutting (pYIN by default)
+
+
+def run_mono(y, sr, sens, min_ms, lo, hi, want_bends, engine="pyin"):
     import librosa
     import numpy as np
     import scipy.ndimage as ndi
@@ -203,10 +321,16 @@ def run_mono(y, sr, sens, min_ms, lo, hi, want_bends):
     hop = 256
     lo = lo or librosa.note_to_hz("A0")
     hi = hi or librosa.note_to_hz("C7")
-    progress(15, "Tracking pitch")
-    f0, voiced, vprob = librosa.pyin(
-        y, fmin=lo, fmax=hi, sr=sr, frame_length=2048, hop_length=hop, fill_na=np.nan
-    )
+    n_grid = 1 + len(y) // hop  # pYIN's frame count (centered frames)
+    if engine == "rmvpe":
+        f0, voiced, vprob = track_rmvpe(y, sr, hop, n_grid, sens, lo, hi)
+    elif engine == "swift":
+        f0, voiced, vprob = track_swift(y, sr, hop, n_grid, sens, lo, hi)
+    else:
+        progress(15, "Tracking pitch")
+        f0, voiced, vprob = librosa.pyin(
+            y, fmin=lo, fmax=hi, sr=sr, frame_length=2048, hop_length=hop, fill_na=np.nan
+        )
     n = len(f0)
     tframe = hop / float(sr)
     rms = librosa.feature.rms(y=y, frame_length=2048, hop_length=hop, center=True)[0][:n]
@@ -219,7 +343,10 @@ def run_mono(y, sr, sens, min_ms, lo, hi, want_bends):
     # voiced: pYIN's decision, loosened/tightened by sensitivity, and not in near silence
     # pYIN's own voiced/unvoiced path, plus low-probability frames at high sensitivity
     gate = peak_db - (40 + 20 * sens)
-    extra = vprob >= (0.9 - 0.8 * sens) if sens > 0.5 else np.zeros(n, dtype=bool)
+    if engine == "pyin" and sens > 0.5:
+        extra = vprob >= (0.9 - 0.8 * sens)
+    else:  # the neural trackers already set their voicing threshold from sens
+        extra = np.zeros(n, dtype=bool)
     on = (voiced | extra) & np.isfinite(f0) & (db > gate)
     midi = np.full(n, np.nan)
     midi[on] = librosa.hz_to_midi(f0[on])
@@ -409,6 +536,73 @@ def run_drums(y, sr, sens):
     return notes
 
 
+ADTOF_LABELS = (36, 38, 47, 42, 49)  # kick, snare, toms, hi-hat, cymbals (its kick 35 -> 36)
+
+
+def run_drums_adtof(path, start, dur, sens):
+    import numpy as np
+
+    progress(5, "Loading the drum model")
+    try:
+        import torch
+        from adtof_pytorch import (
+            FRAME_RNN_THRESHOLDS,
+            PeakPicker,
+            calculate_n_bins,
+            create_frame_rnn_model,
+            get_default_weights_path,
+        )
+        from adtof_pytorch.audio import create_adtof_processor
+    except ImportError as e:
+        raise RuntimeError(
+            "5-drum mode needs ADTOF. Install it with: .venv-midi/bin/pip install "
+            "git+https://github.com/xavriley/ADTOF-pytorch"
+        ) from e
+    import contextlib
+    import io
+
+    import librosa
+
+    fps = 100
+    proc = create_adtof_processor()
+    progress(10, "Reading audio")
+    y, _ = librosa.load(path, sr=proc.sample_rate, mono=True, offset=max(0.0, start), duration=dur if dur > 0 else None)
+    y = np.asarray(y, dtype=np.float32)
+    if y.size == 0:
+        raise RuntimeError("No audio in the selected range.")
+    progress(25, "Listening for drums")
+    spec = proc.apply_filterbank(proc.compute_stft(y)).T[None, :, :, None]
+    model = create_frame_rnn_model(calculate_n_bins())
+    model.eval()
+    with contextlib.redirect_stdout(io.StringIO()):  # it prints the weight path
+        from adtof_pytorch import load_pytorch_weights
+
+        model = load_pytorch_weights(model, get_default_weights_path(), strict=False)
+    with torch.no_grad():
+        act = model(torch.from_numpy(np.ascontiguousarray(spec)).float()).cpu().numpy()[0]  # (T, 5)
+
+    progress(80, "Sorting the kit")
+    scale = 1.3 - 0.6 * sens  # Fewer 1.3x the model's tuned thresholds, More 0.7x
+    picker = PeakPicker(thresholds=[t * scale for t in FRAME_RNN_THRESHOLDS], fps=fps)
+    peaks = picker.pick(act, labels=list(range(5)), label_offset=0)[0]
+    peak = float(np.max(np.abs(y))) or 1.0
+    win = int(0.05 * proc.sample_rate)
+    notes = []
+    for c, times in peaks.items():
+        for t in times:
+            t = float(t)
+            a = int(t * proc.sample_rate)
+            seg = y[max(0, a - win // 5) : a + win]
+            lvl = 20 * np.log10(max(1e-9, float(np.max(np.abs(seg))) / peak)) if seg.size else -60.0
+            f = min(act.shape[0] - 1, int(round(t * fps)))
+            strength = float(act[max(0, f - 2) : f + 3, c].max())
+            # level of the hit, nudged by how sure the model is (a ghost note scores low)
+            vel = db_to_vel(lvl, -40.0) * (0.6 + 0.4 * min(1.0, strength / 0.7))
+            notes.append((t, t + 0.1, ADTOF_LABELS[c], max(1, min(127, int(round(vel))))))
+    notes.sort()
+    return notes
+
+
 def percussive_share(y):
     import librosa
     import numpy as np
@@ -513,13 +707,17 @@ def main():
     ap.add_argument("--low", type=float, default=0.0, help="lowest pitch in Hz (0 = any)")
     ap.add_argument("--high", type=float, default=0.0, help="highest pitch in Hz (0 = any)")
     ap.add_argument("--bends", action="store_true")
+    ap.add_argument("--pitch", default="pyin", choices=["pyin", "rmvpe", "swift"], help="mono pitch tracker")
+    ap.add_argument("--kit", default="basic", choices=["basic", "adtof"], help="drum model")
     ap.add_argument("--progress")
     ap.add_argument("--done")
     a = ap.parse_args()
     PROGRESS = a.progress
     code = 1
     t0 = time.time()
+    tmp_wav = None
     try:
+        a.inp, tmp_wav = readable_path(a.inp)
         sens = min(1.0, max(0.0, a.sens))
         lo = a.low or None
         hi = a.high or None
@@ -556,11 +754,17 @@ def main():
                 mode = "poly"
                 if notes and ch < 0.3:
                     mode = "mono"
-                    notes, bends = run_mono(y, sr, sens, a.min_ms, lo, hi, a.bends)
+                    notes, bends = run_mono(y, sr, sens, a.min_ms, lo, hi, a.bends, a.pitch)
         elif mode == "mono":
-            notes, bends = run_mono(y, sr, sens, a.min_ms, lo, hi, a.bends)
+            notes, bends = run_mono(y, sr, sens, a.min_ms, lo, hi, a.bends, a.pitch)
         elif mode == "drums":
-            notes = run_drums(y, sr, sens)
+            if a.kit == "adtof":
+                notes = run_drums_adtof(a.inp, a.start, a.dur, sens)
+                info.append("5 drums")
+            else:
+                notes = run_drums(y, sr, sens)
+        if mode == "mono" and a.pitch != "pyin":
+            info.append({"rmvpe": "RMVPE", "swift": "SwiftF0"}[a.pitch])
         progress(95, "Writing notes")
         tmp = a.out + ".tmp"
         with open(tmp, "w") as f:
@@ -581,6 +785,11 @@ def main():
         progress(100, "Error: %s" % e)
         code = 1
     finally:
+        if tmp_wav:
+            try:
+                os.remove(tmp_wav)
+            except OSError:
+                pass
         if a.done:
             with open(a.done, "w") as f:
                 f.write(str(code))

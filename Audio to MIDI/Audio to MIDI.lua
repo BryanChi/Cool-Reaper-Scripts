@@ -1,12 +1,13 @@
 -- @description Audio to MIDI
--- @version 1.1
+-- @version 1.2
 -- @author BRYAN
 -- @about
 --   Turns the selected audio items into MIDI on a new track under each one.
 --   Piano uses Transkun, a piano-only model, for notes, velocities and sustain pedal (CC64).
 --   Poly uses Basic Pitch (Spotify's note model, run with ONNX Runtime) for chords, piano,
---   guitar and mixes. Mono tracks the pitch with pYIN for bass, vocals and leads, and can
---   add pitch bends. Drums sorts hits into kick / snare / hat. Auto picks one.
+--   guitar and mixes. Mono tracks the pitch for bass, vocals and leads (pYIN, RMVPE or
+--   SwiftF0), and can add pitch bends. Drums sorts hits into kick / snare / hat, or uses the
+--   ADTOF model for 5 drums (kick, snare, toms, hi-hat, cymbals). Auto picks one.
 --   Needs ReaImGui and a Python venv (.venv-midi) next to this script; the window offers to
 --   set it up on first run.
 -- @provides
@@ -241,6 +242,8 @@ local function python_cmd(py, sidecar, job, opts, paths)
     "--mode", opts.mode,
     "--sens", string.format("%.2f", SENS[opts.sens] or 0.5),
     "--min-ms", tostring(SHORT[opts.short] or 60),
+    "--pitch", opts.pitch or "pyin",
+    "--kit", opts.kit or "basic",
     "--progress", shell_quote(paths.progress),
     "--done", shell_quote(paths.done),
   }
@@ -733,6 +736,8 @@ local function load_opts()
     sens = pick("SENS", "normal", { fewer = 1, normal = 1, more = 1 }),
     short = pick("SHORT", "60", { ["30"] = 1, ["60"] = 1, ["120"] = 1 }),
     bends = ext_get("BENDS", "n") == "y",
+    pitch = pick("PITCH", "pyin", { pyin = 1, rmvpe = 1, swift = 1 }),
+    kit = pick("KIT", "basic", { basic = 1, adtof = 1 }),
     snap = ext_get("SNAP", "n") == "y",
     synth = ext_get("SYNTH", "y") == "y",
     mute_original = ext_get("MUTE", "n") == "y",
@@ -744,6 +749,8 @@ local function save_opts(o)
   ext_set("SENS", o.sens)
   ext_set("SHORT", o.short)
   ext_set("BENDS", o.bends and "y" or "n")
+  ext_set("PITCH", o.pitch)
+  ext_set("KIT", o.kit)
   ext_set("SNAP", o.snap and "y" or "n")
   ext_set("SYNTH", o.synth and "y" or "n")
   ext_set("MUTE", o.mute_original and "y" or "n")
@@ -820,7 +827,8 @@ echo "Using $PY"
 "$VENV/bin/pip" install --no-deps basic-pitch==0.4.0
 "$VENV/bin/pip" install onnxruntime librosa scipy resampy pretty_midi mir_eval scikit-learn soundfile
 "$VENV/bin/pip" install transkun soxr moduleconf
-"$VENV/bin/python" -c "import basic_pitch, onnxruntime, librosa, transkun; print('ok')"
+"$VENV/bin/pip" install rmvpe-onnx swift-f0 "git+https://github.com/xavriley/ADTOF-pytorch@85c192e78f716ea0b111cc8a5ee4a8f6a3a4f8a9"
+"$VENV/bin/python" -c "import basic_pitch, onnxruntime, librosa, transkun, rmvpe_onnx, swift_f0, adtof_pytorch; print('ok')"
 ]]
   return "VENV=" .. shell_quote(venv) .. "; export VENV; " .. sh
 end
@@ -860,6 +868,8 @@ local function opts_for_run()
     sens = o.sens,
     short = o.short,
     bends = o.bends and (o.mode == "mono" or o.mode == "auto"),
+    pitch = o.pitch,
+    kit = o.kit,
     snap = o.snap,
     synth = o.synth,
     mute_original = o.mute_original,
@@ -1136,6 +1146,47 @@ local MODE_OPTS = {
   { key = "drums", label = "Drums", sub = "kit" },
 }
 
+local PITCH_OPTS = {
+  { key = "pyin", label = "pYIN" },
+  { key = "rmvpe", label = "RMVPE" },
+  { key = "swift", label = "SwiftF0" },
+}
+local KIT_OPTS = {
+  { key = "basic", label = "3 drums" },
+  { key = "adtof", label = "5 drums" },
+}
+
+--- engine pickers for the modes that have a choice: Mono's pitch tracker, Drums' model
+local function draw_engines(o)
+  local show_p = o.mode == "mono" or o.mode == "auto"
+  local show_k = o.mode == "drums" or o.mode == "auto"
+  if not (show_p or show_k) then return end
+  section("Engine")
+  local x0, y0 = im.GetCursorScreenPos(ctx)
+  local saveW = W
+  local both = show_p and show_k
+  local pw = both and math.floor((W - 8) * 0.6) or W
+  local kw = both and (W - 8 - pw) or W
+  local kx = both and (x0 + pw + 8) or x0
+  if show_p then
+    W = pw
+    o.pitch = segmented("##pitch", PITCH_OPTS, o.pitch, 28)
+  end
+  if show_k then
+    im.SetCursorScreenPos(ctx, kx, y0)
+    W = kw
+    o.kit = segmented("##kit", KIT_OPTS, o.kit, 28)
+  end
+  W = saveW
+  local dl = im.GetWindowDrawList(ctx)
+  local y1 = y0 + 28 + 6
+  if show_p then caps(dl, x0, y1, P.ink3, "Mono pitch", 9, false, 1.1) end
+  if show_k then caps(dl, kx, y1, P.ink3, "Drum kit", 9, false, 1.1) end
+  im.SetCursorScreenPos(ctx, x0, y1)
+  im.Dummy(ctx, W, 12)
+  gap(14)
+end
+
 local function draw_setup()
   refresh_items(false)
   local o = UI.opts
@@ -1171,6 +1222,8 @@ local function draw_setup()
   section("Sound")
   o.mode = segmented("##mode", MODE_OPTS, o.mode, 38)
   gap(16)
+
+  draw_engines(o)
 
   section("Notes")
   local x0, y0 = im.GetCursorScreenPos(ctx)
@@ -1286,10 +1339,16 @@ local function draw_job_detail(job)
     gap(4)
     local x, y = im.GetCursorScreenPos(ctx)
     local line = (MODE_NAME[res.mode] or res.mode)
+    if res.mode == "mono" then
+      local eng = (res.info or ""):match("RMVPE") or (res.info or ""):match("SwiftF0")
+      if eng then line = line .. " (" .. eng .. ")" end
+    end
     if (res.info or ""):find("no piano found", 1, true) then
       line = "No piano found, used Poly"
     end
-    if res.mode == "drums" then
+    if res.mode == "drums" and (res.info or ""):find("5 drums", 1, true) then
+      line = line .. "  ·  kick 36  snare 38  tom 47  hat 42  cym 49"
+    elseif res.mode == "drums" then
       line = line .. "  ·  kick 36  snare 38  hat 42"
     else
       line = line .. "  ·  " .. note_name(res.lo) .. " – " .. note_name(res.hi)
